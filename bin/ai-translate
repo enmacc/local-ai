@@ -525,7 +525,8 @@ def argomenti() -> argparse.Namespace:
                               help="temperatura 0-2; default: quella dichiarata nel prompt")
     analizzatore.add_argument("--da", default="inglese", help="lingua di partenza (default: inglese)")
     analizzatore.add_argument("--a", default="italiano", help="lingua di arrivo (default: italiano)")
-    analizzatore.add_argument("--glossario", type=Path, help="file con corrispondenze fisse, una per riga")
+    analizzatore.add_argument("--glossario", type=Path, metavar="FILE",
+                              help="file di testo con le corrispondenze da tenere fisse, una per riga")
     analizzatore.add_argument("--istruzione", type=Path, metavar="FILE",
                               help=f"modello di prompt da usare (default: {PERCORSO_PROMPT})")
     analizzatore.add_argument("--mostra-prompt", action="store_true",
@@ -546,9 +547,17 @@ def main() -> None:
 
     glossario = ""
     if opzioni.glossario:
+        if opzioni.glossario.is_dir():
+            errore(f"--glossario vuole un file, non una cartella: {opzioni.glossario}")
         if not opzioni.glossario.is_file():
-            errore(f"glossario non trovato: {opzioni.glossario}")
+            errore(
+                f"glossario non trovato: {opzioni.glossario}\n"
+                "  È un file di testo che scrivi tu, una corrispondenza per riga:\n"
+                '    printf "Inspector -> ispettore\\nMr -> signor\\n" > nomi.txt'
+            )
         glossario = opzioni.glossario.read_text(encoding="utf-8").strip()
+        if not glossario:
+            avviso(f"il glossario {opzioni.glossario} è vuoto: procedo come se non ci fosse.")
 
     istruzione, intestazione = carica_istruzione(opzioni.istruzione)
 
