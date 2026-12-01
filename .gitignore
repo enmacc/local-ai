@@ -1,0 +1,12 @@
+# Cache delle estrazioni, se verrà implementata (vedi README, "Come estenderlo")
+cache/
+
+# Output di prova
+*.out
+/tmp-*
+
+# Editor
+.*.swp
+*~
+.idea/
+.vscode/

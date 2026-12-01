@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+#
+# ai — assistente AI locale e privato su testi e documenti.
+#
+# Nessun dato lascia la macchina: il modello gira in Ollama su 127.0.0.1.
+# L'estrazione del testo la fanno strumenti normali (pdftotext, pandoc,
+# tesseract); il modello vede solo testo.
+#
+# Documentazione ed estensioni: ../README.md
+#
+set -euo pipefail
+
+readonly VERSION="1.1"
+
+# Radice del progetto, risolta anche se lo script è raggiunto via symlink.
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+readonly PROJECT_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+readonly PROMPTS_DIR="$PROJECT_DIR/prompts"
+
+# Velocità misurate su questo portatile (Ryzen 5 7530U, CPU-only, qwen3.5:4b).
+# Servono solo a stimare l'attesa prima di partire. Vedi README, "Prestazioni".
+readonly TOKEN_AL_SEC=33
+readonly CARATTERI_PER_TOKEN=4
+readonly SOGLIA_AVVISO_SEC=90
+
+MODELLO="${AI_MODEL:-qwen3.5:4b}"
+OLLAMA_HOST_URL="${OLLAMA_HOST:-http://127.0.0.1:11434}"
+
+istruzione=""
+file_input=""
+file_output=""
+intervallo_pagine=""
+limite_caratteri="${AI_MAX_CHARS:-0}"
+solo_stima=0
+conferma_automatica=0
+pensiero=0
+lingue_ocr="${AI_OCR_LANGS:-ita+eng}"
+RESTANTI=()
+
+TMPDIR_LAVORO=""
+
+# Attenzione: l'uscita di questa funzione diventa il codice di uscita dello
+# script, perché è agganciata al trap EXIT. Deve sempre restituire 0.
+pulisci() {
+    if [[ -n "$TMPDIR_LAVORO" && -d "$TMPDIR_LAVORO" ]]; then
+        rm -rf "$TMPDIR_LAVORO"
+    fi
+}
+trap pulisci EXIT
+
+errore() { printf 'ai: %s\n' "$*" >&2; exit 1; }
+avviso() { printf 'ai: %s\n' "$*" >&2; }
+
+aiuto() {
+    cat <<FINE
+ai — assistente AI locale e privato (v$VERSION)
+
+USO
+  ai "istruzione" [file]        elabora un file con l'istruzione data
+  ai "istruzione"               domanda secca, senza allegati
+  ... | ai "istruzione"         legge il testo dallo standard input
+
+OPZIONI
+  -p NOME     usa l'istruzione salvata in prompts/NOME.md
+  -m MODELLO  modello Ollama da usare (default: $MODELLO, o \$AI_MODEL)
+  -r DA-A     solo queste pagine del PDF (es. -r 3-7, -r 5-5)
+  -c N        taglia l'input a N caratteri (0 = nessun limite)
+  -o FILE     salva la risposta su FILE, oltre a mostrarla
+  -t          attiva il ragionamento del modello: risposte migliori, molto
+              più lente. Per default è disattivato.
+  -n          non chiamare il modello: mostra solo dimensioni e stima tempi
+  -y          non chiedere conferma sugli input lunghi
+  -l          elenca le istruzioni salvate e i modelli disponibili
+  -h          questo aiuto
+
+Le opzioni possono stare prima o dopo il nome del file.
+
+FORMATI
+  testo semplice  .txt .md e qualsiasi file di testo
+  PDF             .pdf  (OCR automatico se il PDF è una scansione)
+  documenti       .odt .doc .docx .rtf .html .epub  (via pandoc)
+
+ESEMPI
+  ai "riassumi in 5 punti" verbale.pdf
+  ai -p summary -r 1-4 contratto.pdf
+  ai -p proofread lettera.md -o lettera-corretta.md
+  pdftotext -layout bolletta.pdf - | ai "estrai importo e scadenza"
+  ai -n relazione.odt          # quanto ci metterebbe?
+FINE
+}
+
+elenca() {
+    printf 'Istruzioni salvate in %s:\n' "$PROMPTS_DIR"
+    if compgen -G "$PROMPTS_DIR/*.md" > /dev/null; then
+        for p in "$PROMPTS_DIR"/*.md; do
+            nome="$(basename "$p" .md)"
+            prima_riga="$(grep -m1 -v '^\s*$' "$p" || true)"
+            printf '  %-14s %s\n' "$nome" "${prima_riga:0:60}"
+        done
+    else
+        printf '  (nessuna)\n'
+    fi
+    printf '\nModelli Ollama installati:\n'
+    ollama list 2>/dev/null | tail -n +2 | sed 's/^/  /' || printf '  (ollama non raggiungibile)\n'
+}
+
+# Analizza le opzioni e lascia in RESTANTI gli argomenti non-opzione.
+# Richiamabile più volte, così le opzioni possono stare anche dopo il file.
+analizza_opzioni() {
+    OPTIND=1
+    while getopts ':p:m:r:c:o:ntylh' opzione "$@"; do
+        case "$opzione" in
+            p)
+                file_prompt="$PROMPTS_DIR/$OPTARG.md"
+                [[ -r "$file_prompt" ]] || errore "istruzione '$OPTARG' inesistente. Vedi: ai -l"
+                istruzione="$(cat "$file_prompt")"
+                ;;
+            m) MODELLO="$OPTARG" ;;
+            r) intervallo_pagine="$OPTARG" ;;
+            c) limite_caratteri="$OPTARG" ;;
+            o) file_output="$OPTARG" ;;
+            n) solo_stima=1 ;;
+            t) pensiero=1 ;;
+            y) conferma_automatica=1 ;;
+            l) elenca; exit 0 ;;
+            h) aiuto; exit 0 ;;
+            :) errore "l'opzione -$OPTARG richiede un argomento. Vedi: ai -h" ;;
+            \?) errore "opzione sconosciuta: -$OPTARG. Vedi: ai -h" ;;
+        esac
+    done
+    RESTANTI=("${@:$OPTIND}")
+}
+
+# Verifica che il servizio locale risponda prima di fare lavoro inutile.
+controlla_ollama() {
+    command -v ollama > /dev/null || errore "ollama non è installato."
+    curl -sf -m 5 "$OLLAMA_HOST_URL/api/version" > /dev/null \
+        || errore "il servizio Ollama non risponde su $OLLAMA_HOST_URL (prova: systemctl start ollama)."
+}
+
+# Vero se il modello scelto è un "thinking model": solo a questi si può
+# passare --think, e sono quelli che senza freno generano per minuti.
+modello_pensa() {
+    local corpo
+    corpo="$(jq -nc --arg m "$MODELLO" '{model: $m}')"
+    curl -sf -m 15 "$OLLAMA_HOST_URL/api/show" -d "$corpo" 2>/dev/null \
+        | jq -e '(.capabilities // []) | index("thinking")' > /dev/null 2>&1
+}
+
+# Estrae testo da un PDF, con OCR di riserva se il PDF è una scansione.
+estrai_pdf() {
+    local file="$1" testo="" opzioni_pagine=()
+
+    command -v pdftotext > /dev/null || errore "serve pdftotext (pacchetto poppler-utils)."
+
+    if [[ -n "$intervallo_pagine" ]]; then
+        [[ "$intervallo_pagine" =~ ^([0-9]+)-([0-9]+)$ ]] \
+            || errore "intervallo pagine non valido: '$intervallo_pagine' (atteso DA-A)."
+        opzioni_pagine=(-f "${BASH_REMATCH[1]}" -l "${BASH_REMATCH[2]}")
+    fi
+
+    testo="$(pdftotext -layout "${opzioni_pagine[@]}" "$file" - 2>/dev/null || true)"
+
+    # Meno di 100 caratteri su un PDF significa quasi sempre pagine-immagine.
+    if [[ "${#testo}" -lt 100 ]]; then
+        command -v pdftoppm > /dev/null && command -v tesseract > /dev/null \
+            || errore "il PDF sembra una scansione e servono pdftoppm e tesseract per l'OCR."
+        avviso "nessun testo estraibile: passo all'OCR (lingue: $lingue_ocr). Può volerci qualche minuto."
+        TMPDIR_LAVORO="$(mktemp -d)"
+        pdftoppm -r 300 -png "${opzioni_pagine[@]}" "$file" "$TMPDIR_LAVORO/pagina"
+        testo=""
+        for immagine in "$TMPDIR_LAVORO"/pagina*.png; do
+            testo+="$(tesseract "$immagine" - -l "$lingue_ocr" 2>/dev/null || true)"$'\n'
+        done
+    fi
+
+    printf '%s' "$testo"
+}
+
+# Estrae testo da documenti d'ufficio e formati marcati.
+estrai_documento() {
+    local file="$1"
+    command -v pandoc > /dev/null \
+        || errore "serve pandoc per convertire $(basename "$file")."
+    pandoc -t plain --wrap=none "$file" 2>/dev/null \
+        || errore "pandoc non è riuscito a convertire $(basename "$file")."
+}
+
+leggi_contenuto() {
+    local file="$1"
+    [[ -r "$file" ]] || errore "file non leggibile: $file"
+
+    case "${file,,}" in
+        *.pdf) estrai_pdf "$file" ;;
+        *.odt | *.doc | *.docx | *.rtf | *.html | *.htm | *.epub) estrai_documento "$file" ;;
+        *)
+            # Rifiuta i binari: finirebbero nel prompt come rumore.
+            if [[ "$(file -b --mime-encoding "$file")" == "binary" ]]; then
+                errore "$(basename "$file") è un file binario. Formati supportati: ai -h"
+            fi
+            cat "$file"
+            ;;
+    esac
+}
+
+# --- argomenti ---------------------------------------------------------------
+
+analizza_opzioni "$@"
+set -- "${RESTANTI[@]}"
+
+# Con -p l'istruzione arriva dal file, quindi il primo argomento è già il file.
+if [[ -z "$istruzione" ]]; then
+    [[ $# -ge 1 ]] || { aiuto; exit 1; }
+    istruzione="$1"
+    shift
+fi
+
+if [[ $# -ge 1 ]]; then
+    file_input="$1"
+    shift
+fi
+
+# Secondo giro: opzioni scritte dopo il nome del file.
+if [[ $# -ge 1 ]]; then
+    analizza_opzioni "$@"
+    set -- "${RESTANTI[@]}"
+    [[ $# -ge 1 ]] && avviso "argomenti ignorati: $*"
+fi
+
+# --- input -------------------------------------------------------------------
+
+contenuto=""
+if [[ -n "$file_input" ]]; then
+    contenuto="$(leggi_contenuto "$file_input")"
+elif [[ ! -t 0 ]]; then
+    contenuto="$(cat)"
+fi
+
+if [[ "$limite_caratteri" -gt 0 && "${#contenuto}" -gt "$limite_caratteri" ]]; then
+    avviso "input tagliato da ${#contenuto} a $limite_caratteri caratteri."
+    contenuto="${contenuto:0:$limite_caratteri}"
+fi
+
+caratteri="${#contenuto}"
+token_stimati=$((caratteri / CARATTERI_PER_TOKEN))
+secondi_stimati=$((token_stimati / TOKEN_AL_SEC))
+
+if [[ "$solo_stima" -eq 1 ]]; then
+    printf 'modello:     %s\n' "$MODELLO"
+    printf 'ragionamento: %s\n' "$([[ "$pensiero" -eq 1 ]] && echo attivo || echo disattivato)"
+    printf 'input:       %s caratteri, ~%s token\n' "$caratteri" "$token_stimati"
+    printf 'lettura:     ~%ss (stima a %s token/s)\n' "$secondi_stimati" "$TOKEN_AL_SEC"
+    printf 'istruzione:  %s\n' "${istruzione:0:70}"
+    exit 0
+fi
+
+if [[ "$secondi_stimati" -gt "$SOGLIA_AVVISO_SEC" && "$conferma_automatica" -eq 0 ]]; then
+    avviso "input grande: ~$token_stimati token, solo per leggerlo servono ~${secondi_stimati}s."
+    avviso "Riduci con -r (pagine) o -c (caratteri), oppure confermi."
+    if [[ -r /dev/tty ]]; then
+        read -r -p "Procedo? [s/N] " risposta < /dev/tty || risposta=""
+        [[ "$risposta" =~ ^[sSyY]$ ]] || { avviso "annullato."; exit 1; }
+    fi
+fi
+
+# --- chiamata ----------------------------------------------------------------
+
+controlla_ollama
+
+# Senza freno un thinking model ragiona per minuti a 10 token/s: per l'uso
+# sporadico il ragionamento resta spento, e con -t si accende ma si nasconde.
+opzioni_ollama=()
+if modello_pensa; then
+    if [[ "$pensiero" -eq 1 ]]; then
+        opzioni_ollama+=(--think=true --hidethinking)
+    else
+        opzioni_ollama+=(--think=false)
+    fi
+elif [[ "$pensiero" -eq 1 ]]; then
+    avviso "il modello $MODELLO non supporta il ragionamento: -t ignorato."
+fi
+
+if [[ -n "$contenuto" ]]; then
+    prompt="$(printf '%s\n\n--- TESTO ---\n%s\n' "$istruzione" "$contenuto")"
+else
+    prompt="$istruzione"
+fi
+
+if [[ -n "$file_output" ]]; then
+    printf '%s' "$prompt" | ollama run "${opzioni_ollama[@]}" "$MODELLO" | tee "$file_output"
+    avviso "risposta salvata in $file_output"
+else
+    printf '%s' "$prompt" | ollama run "${opzioni_ollama[@]}" "$MODELLO"
+fi
