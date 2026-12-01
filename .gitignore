@@ -1,9 +1,18 @@
 # Cache delle estrazioni, se verrà implementata (vedi README, "Come estenderlo")
 cache/
 
+# Parti e output di ai-translate, prodotti accanto al PDF di partenza
+*.parti/
+*.bilingue.html
+*.bilingue.jsonl
+
 # Output di prova
 *.out
 /tmp-*
+
+# Python
+__pycache__/
+*.pyc
 
 # Editor
 .*.swp

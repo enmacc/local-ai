@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""ai-translate — traduzione affiancata di un PDF, in locale con Ollama.
+
+Estrae il testo da un PDF, lo spezza in blocchi che stiano nella finestra di
+contesto, li traduce uno per uno e assembla una tabella a due colonne con
+l'originale a sinistra e la traduzione a destra.
+
+Il lavoro è ripartibile: ogni blocco tradotto viene salvato subito, e una
+nuova esecuzione riprende da dove si era interrotta.
+
+Perché Python e non bash come `ai`: qui il lavoro è ricostruire i paragrafi,
+riunire le parole spezzate a fine riga e contare i token per riempire i
+blocchi. Manipolazione di testo, dove bash diventa illeggibile.
+
+Documentazione: ../README.md, sezione "Tradurre un PDF".
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import json
+import re
+import statistics
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+# Misure di questo portatile (Ryzen 5 7530U, CPU-only, qwen3.5:4b).
+CARATTERI_PER_TOKEN = 4
+TOKEN_AL_SEC_LETTURA = 33
+TOKEN_AL_SEC_SCRITTURA = 10
+
+# Nella traduzione l'output è lungo quanto l'input, e in italiano di più:
+# il tokenizzatore è ottimizzato per l'inglese. Il blocco di partenza deve
+# quindi lasciare spazio a sé stesso, alla propria traduzione e all'istruzione.
+FATTORE_ESPANSIONE = 1.4
+MARGINE_SICUREZZA_TOKEN = 150
+
+
+def errore(messaggio: str) -> None:
+    print(f"ai-translate: {messaggio}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def avviso(messaggio: str) -> None:
+    print(f"ai-translate: {messaggio}", file=sys.stderr)
+
+
+def stima_token(testo: str) -> int:
+    return max(1, len(testo) // CARATTERI_PER_TOKEN)
+
+
+# --- estrazione e pulizia del testo -----------------------------------------
+
+
+def estrai_pdf(percorso: Path, da: int | None, a: int | None) -> list[str]:
+    """Restituisce il testo del PDF, una stringa per pagina.
+
+    Si usa pdftotext senza -layout: per la prosa conta l'ordine di lettura,
+    non la posizione sulla pagina.
+    """
+    comando = ["pdftotext"]
+    if da is not None:
+        comando += ["-f", str(da)]
+    if a is not None:
+        comando += ["-l", str(a)]
+    comando += [str(percorso), "-"]
+
+    try:
+        completato = subprocess.run(comando, capture_output=True, check=True)
+    except FileNotFoundError:
+        errore("serve pdftotext (pacchetto poppler-utils).")
+    except subprocess.CalledProcessError as eccezione:
+        errore(f"pdftotext ha fallito: {eccezione.stderr.decode(errors='replace').strip()}")
+
+    testo = completato.stdout.decode("utf-8", errors="replace")
+    # pdftotext separa le pagine con un avanzamento modulo.
+    return testo.split("\f")
+
+
+def righe_ricorrenti(pagine: list[str], soglia: float = 0.5) -> set[str]:
+    """Individua intestazioni e piedi di pagina: righe che tornano su molte pagine."""
+    conteggio: Counter[str] = Counter()
+    for pagina in pagine:
+        righe = [r.strip() for r in pagina.splitlines() if r.strip()]
+        # Solo le prime e le ultime due righe possono essere intestazioni.
+        for riga in set(righe[:2] + righe[-2:]):
+            conteggio[riga] += 1
+
+    minimo = max(3, int(len(pagine) * soglia))
+    return {riga for riga, quante in conteggio.items() if quante >= minimo}
+
+
+def inferisci_paragrafi(righe: list[str]) -> list[str]:
+    """Ricostruisce i paragrafi quando il PDF non li separa con righe vuote.
+
+    In un testo impaginato tutte le righe arrivano al margine destro tranne
+    l'ultima di ogni paragrafo. Una riga più corta della media che termina
+    con punteggiatura di fine frase segnala quindi una fine di paragrafo.
+    """
+    piene = [r for r in righe if r]
+    if not piene:
+        return []
+
+    mediana = statistics.median(len(r) for r in piene)
+    paragrafi: list[str] = []
+    corrente: list[str] = []
+
+    def chiudi() -> None:
+        nonlocal corrente
+        if corrente:
+            paragrafi.append(" ".join(corrente))
+            corrente = []
+
+    for riga in piene:
+        # Un titolo tutto in maiuscolo sta per conto suo.
+        if len(riga) < mediana and riga == riga.upper() and any(c.isalpha() for c in riga):
+            chiudi()
+            paragrafi.append(riga)
+            continue
+
+        corrente.append(riga)
+        fine_frase = re.search(r"[.!?][\"')\u201d\u2019]*$", riga)
+        if fine_frase and len(riga) < mediana * 0.85:
+            chiudi()
+
+    chiudi()
+    return paragrafi
+
+
+def normalizza(pagine: list[str]) -> list[str]:
+    """Da pagine grezze a paragrafi puliti.
+
+    Scarta numeri di pagina e intestazioni ripetute, riunisce le parole
+    spezzate dal trattino di fine riga e ricompone i paragrafi che
+    l'estrazione ha frantumato in righe.
+    """
+    da_scartare = righe_ricorrenti(pagine)
+    utili: list[str] = []
+
+    for pagina in pagine:
+        for riga in pagina.splitlines():
+            pulita = riga.strip()
+            if not pulita:
+                utili.append("")
+                continue
+            if pulita in da_scartare:
+                continue
+            # Numeri di pagina, isolati o nella forma "- 12 -".
+            if re.fullmatch(r"[-–—\s]*\d{1,4}[-–—\s]*", pulita):
+                continue
+            utili.append(pulita)
+
+    testo = "\n".join(utili)
+
+    # Parola spezzata a fine riga: "sud-\ndenly" -> "suddenly".
+    testo = re.sub(r"(\w)-\n(\w)", r"\1\2", testo)
+    # Righe vuote multiple: un solo separatore di paragrafo.
+    testo = re.sub(r"\n{2,}", "\n\n", testo)
+
+    paragrafi = []
+    for blocco in testo.split("\n\n"):
+        # Dentro un paragrafo le andate a capo sono dell'impaginazione.
+        paragrafo = " ".join(riga.strip() for riga in blocco.splitlines())
+        paragrafo = re.sub(r"\s{2,}", " ", paragrafo).strip()
+        if paragrafo:
+            paragrafi.append(paragrafo)
+
+    # Alcuni PDF non lasciano righe vuote tra i paragrafi: l'estrazione
+    # produce allora un unico blocco enorme. In quel caso si ricava la
+    # struttura dalla lunghezza delle righe.
+    righe_totali = sum(1 for r in utili if r)
+    if len(paragrafi) <= 2 and righe_totali > 6:
+        dedotti = inferisci_paragrafi(testo.replace("\n\n", "\n").splitlines())
+        if len(dedotti) > len(paragrafi):
+            return dedotti
+
+    return paragrafi
+
+
+def spezza_in_frasi(paragrafo: str) -> list[str]:
+    """Divide un paragrafo troppo lungo sui confini di frase.
+
+    Si usa finditer e non una lookbehind: la virgoletta che può seguire il
+    punto rende il contesto a larghezza variabile, che `re` non accetta.
+    """
+    modello = re.compile(r"[^.!?]*[.!?]+[\"'\u201d\u2019]*\s*|[^.!?]+$")
+    pezzi = [trovato.group().strip() for trovato in modello.finditer(paragrafo)]
+    return [p for p in pezzi if p]
+
+
+def componi_blocchi(paragrafi: list[str], token_massimi: int) -> list[str]:
+    """Accorpa paragrafi interi finché stanno nel budget di token.
+
+    Un paragrafo più grande del budget viene diviso per frasi. Il blocco è
+    l'unità di allineamento: una riga della tabella finale.
+    """
+    blocchi: list[str] = []
+    corrente: list[str] = []
+    token_corrente = 0
+
+    def chiudi() -> None:
+        nonlocal corrente, token_corrente
+        if corrente:
+            blocchi.append("\n\n".join(corrente))
+            corrente = []
+            token_corrente = 0
+
+    for paragrafo in paragrafi:
+        token_paragrafo = stima_token(paragrafo)
+
+        if token_paragrafo > token_massimi:
+            chiudi()
+            gruppo: list[str] = []
+            token_gruppo = 0
+            for frase in spezza_in_frasi(paragrafo):
+                token_frase = stima_token(frase)
+                if gruppo and token_gruppo + token_frase > token_massimi:
+                    blocchi.append(" ".join(gruppo))
+                    gruppo, token_gruppo = [], 0
+                gruppo.append(frase)
+                token_gruppo += token_frase
+            if gruppo:
+                blocchi.append(" ".join(gruppo))
+            continue
+
+        if corrente and token_corrente + token_paragrafo > token_massimi:
+            chiudi()
+        corrente.append(paragrafo)
+        token_corrente += token_paragrafo
+
+    chiudi()
+    return blocchi
+
+
+# --- traduzione --------------------------------------------------------------
+
+ISTRUZIONE = """Traduci in {lingua_arrivo} il testo {lingua_partenza} che segue.
+
+Regole:
+
+- Traduci tutto il testo, senza riassumere, commentare o aggiungere nulla.
+- Mantieni la suddivisione in paragrafi dell'originale.
+- Conserva i nomi propri e i toponimi come sono.
+- Rendi il dialogo come dialogo, con la punteggiatura italiana.
+- Restituisci soltanto la traduzione, senza note né testo originale.
+{glossario}
+--- TESTO ---
+{testo}
+"""
+
+
+@dataclass
+class Configurazione:
+    modello: str
+    host: str
+    contesto: int
+    temperatura: float
+    timeout: int
+    lingua_partenza: str
+    lingua_arrivo: str
+    glossario: str
+
+
+def costruisci_prompt(blocco: str, conf: Configurazione) -> str:
+    sezione_glossario = ""
+    if conf.glossario:
+        sezione_glossario = (
+            "\nUsa queste corrispondenze fisse, sempre uguali:\n\n"
+            f"{conf.glossario}\n"
+        )
+    return ISTRUZIONE.format(
+        lingua_partenza=conf.lingua_partenza,
+        lingua_arrivo=conf.lingua_arrivo,
+        glossario=sezione_glossario,
+        testo=blocco,
+    )
+
+
+def traduci(blocco: str, conf: Configurazione) -> str:
+    corpo = json.dumps(
+        {
+            "model": conf.modello,
+            "prompt": costruisci_prompt(blocco, conf),
+            "stream": False,
+            "think": False,
+            "options": {
+                "num_ctx": conf.contesto,
+                "temperature": conf.temperatura,
+            },
+        }
+    ).encode()
+
+    richiesta = urllib.request.Request(
+        f"{conf.host}/api/generate",
+        data=corpo,
+        headers={"Content-Type": "application/json"},
+    )
+
+    try:
+        with urllib.request.urlopen(richiesta, timeout=conf.timeout) as risposta:
+            dati = json.load(risposta)
+    except urllib.error.HTTPError as eccezione:
+        dettaglio = eccezione.read().decode(errors="replace")
+        raise RuntimeError(f"HTTP {eccezione.code}: {dettaglio.strip()}") from None
+    except urllib.error.URLError as eccezione:
+        raise RuntimeError(f"servizio non raggiungibile: {eccezione.reason}") from None
+
+    if "error" in dati:
+        raise RuntimeError(dati["error"])
+
+    return dati.get("response", "").strip()
+
+
+# --- assemblaggio dell'output ------------------------------------------------
+
+MODELLO_HTML = """<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{titolo}</title>
+<style>
+  :root {{ color-scheme: light dark; }}
+  body {{
+    font-family: Georgia, "Times New Roman", serif;
+    line-height: 1.6;
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 1.5rem;
+  }}
+  h1 {{ font-size: 1.5rem; }}
+  .nota {{ font-family: system-ui, sans-serif; font-size: 0.85rem; opacity: 0.75; }}
+  table {{ border-collapse: collapse; width: 100%; margin-top: 1.5rem; }}
+  th {{
+    text-align: left;
+    font-family: system-ui, sans-serif;
+    font-size: 0.8rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 0.5rem 1rem;
+    border-bottom: 2px solid currentColor;
+    position: sticky;
+    top: 0;
+    background: Canvas;
+  }}
+  td {{
+    width: 50%;
+    vertical-align: top;
+    padding: 1rem;
+    border-bottom: 1px solid rgba(128, 128, 128, 0.35);
+  }}
+  td p {{ margin: 0 0 0.75em; }}
+  td p:last-child {{ margin-bottom: 0; }}
+  tr:target {{ outline: 2px solid Highlight; }}
+  @media print {{
+    body {{ max-width: none; }}
+    th {{ position: static; }}
+    tr {{ page-break-inside: avoid; }}
+  }}
+  @media (max-width: 700px) {{
+    td {{ display: block; width: auto; border-bottom: none; }}
+    td:last-child {{ border-bottom: 1px solid rgba(128, 128, 128, 0.35); }}
+  }}
+</style>
+</head>
+<body>
+<h1>{titolo}</h1>
+<p class="nota">Traduzione automatica prodotta in locale con {modello}. Da
+rileggere: un modello di queste dimensioni traduce in modo comprensibile ma
+non sempre corretto.</p>
+<table>
+<caption class="nota">Testo originale e traduzione affiancati, {quanti} blocchi.</caption>
+<thead>
+<tr><th scope="col" lang="{tag_partenza}">{lingua_partenza}</th><th scope="col" lang="{tag_arrivo}">{lingua_arrivo}</th></tr>
+</thead>
+<tbody>
+{righe}
+</tbody>
+</table>
+</body>
+</html>
+"""
+
+TAG_LINGUA = {
+    "inglese": "en",
+    "italiano": "it",
+    "francese": "fr",
+    "spagnolo": "es",
+    "tedesco": "de",
+}
+
+
+def in_paragrafi_html(testo: str) -> str:
+    pezzi = [p.strip() for p in testo.split("\n\n") if p.strip()]
+    if not pezzi:
+        return "<p></p>"
+    return "".join(f"<p>{html.escape(p)}</p>" for p in pezzi)
+
+
+def scrivi_html(coppie: list[dict], destinazione: Path, titolo: str, conf: Configurazione) -> None:
+    tag_partenza = TAG_LINGUA.get(conf.lingua_partenza.lower(), "und")
+    tag_arrivo = TAG_LINGUA.get(conf.lingua_arrivo.lower(), "und")
+
+    righe = []
+    for coppia in coppie:
+        righe.append(
+            f'<tr id="b{coppia["indice"]}">'
+            f'<td lang="{tag_partenza}">{in_paragrafi_html(coppia["originale"])}</td>'
+            f'<td lang="{tag_arrivo}">{in_paragrafi_html(coppia["traduzione"])}</td>'
+            f"</tr>"
+        )
+
+    destinazione.write_text(
+        MODELLO_HTML.format(
+            titolo=html.escape(titolo),
+            modello=html.escape(conf.modello),
+            quanti=len(coppie),
+            lingua_partenza=html.escape(conf.lingua_partenza.capitalize()),
+            lingua_arrivo=html.escape(conf.lingua_arrivo.capitalize()),
+            tag_partenza=tag_partenza,
+            tag_arrivo=tag_arrivo,
+            righe="\n".join(righe),
+        ),
+        encoding="utf-8",
+    )
+
+
+# --- orchestrazione ----------------------------------------------------------
+
+
+def formatta_durata(secondi: float) -> str:
+    secondi = int(secondi)
+    if secondi < 60:
+        return f"{secondi}s"
+    if secondi < 3600:
+        return f"{secondi // 60}m {secondi % 60:02d}s"
+    return f"{secondi // 3600}h {(secondi % 3600) // 60:02d}m"
+
+
+def argomenti() -> argparse.Namespace:
+    analizzatore = argparse.ArgumentParser(
+        prog="ai-translate",
+        description="Traduce un PDF in locale e produce una tabella affiancata.",
+        epilog="Il lavoro è ripartibile: rilanciando il comando riprende dai blocchi mancanti.",
+    )
+    analizzatore.add_argument("pdf", type=Path, help="file PDF da tradurre")
+    analizzatore.add_argument("-o", "--output", type=Path, help="file HTML da produrre (default: accanto al PDF)")
+    analizzatore.add_argument("-f", "--da-pagina", type=int, metavar="N", help="prima pagina")
+    analizzatore.add_argument("-l", "--a-pagina", type=int, metavar="N", help="ultima pagina")
+    analizzatore.add_argument("-m", "--modello", default="qwen3.5:4b")
+    analizzatore.add_argument("--contesto", type=int, default=4096, help="finestra di contesto (default: 4096)")
+    analizzatore.add_argument("--blocco", type=int, metavar="TOKEN", help="dimensione dei blocchi; default calcolato dal contesto")
+    analizzatore.add_argument("-T", "--temperatura", type=float, default=0.2)
+    analizzatore.add_argument("--da", default="inglese", help="lingua di partenza (default: inglese)")
+    analizzatore.add_argument("--a", default="italiano", help="lingua di arrivo (default: italiano)")
+    analizzatore.add_argument("--glossario", type=Path, help="file con corrispondenze fisse, una per riga")
+    analizzatore.add_argument("--titolo", help="titolo del documento prodotto")
+    analizzatore.add_argument("--timeout", type=int, default=900)
+    analizzatore.add_argument("--host", default="http://127.0.0.1:11434")
+    analizzatore.add_argument("-n", "--prova", action="store_true", help="mostra il piano e la stima, senza tradurre")
+    analizzatore.add_argument("--riparti-da-zero", action="store_true", help="ignora i blocchi già tradotti")
+    return analizzatore.parse_args()
+
+
+def main() -> None:
+    opzioni = argomenti()
+
+    if not opzioni.pdf.is_file():
+        errore(f"file non trovato: {opzioni.pdf}")
+
+    glossario = ""
+    if opzioni.glossario:
+        if not opzioni.glossario.is_file():
+            errore(f"glossario non trovato: {opzioni.glossario}")
+        glossario = opzioni.glossario.read_text(encoding="utf-8").strip()
+
+    conf = Configurazione(
+        modello=opzioni.modello,
+        host=opzioni.host.rstrip("/"),
+        contesto=opzioni.contesto,
+        temperatura=opzioni.temperatura,
+        timeout=opzioni.timeout,
+        lingua_partenza=opzioni.da,
+        lingua_arrivo=opzioni.a,
+        glossario=glossario,
+    )
+
+    # Budget: nel contesto devono stare l'istruzione, il blocco e la sua
+    # traduzione, che è più lunga dell'originale.
+    token_istruzione = stima_token(costruisci_prompt("", conf))
+    disponibili = conf.contesto - token_istruzione - MARGINE_SICUREZZA_TOKEN
+    token_blocco = opzioni.blocco or int(disponibili / (1 + FATTORE_ESPANSIONE))
+    if token_blocco < 50:
+        errore(f"contesto troppo piccolo ({conf.contesto}): non resta spazio per il testo.")
+
+    pagine = estrai_pdf(opzioni.pdf, opzioni.da_pagina, opzioni.a_pagina)
+    paragrafi = normalizza(pagine)
+    if not paragrafi:
+        errore("nessun testo estratto. Se il PDF è una scansione serve prima un OCR.")
+
+    blocchi = componi_blocchi(paragrafi, token_blocco)
+    token_totali = sum(stima_token(b) for b in blocchi)
+    secondi_stimati = (
+        token_totali / TOKEN_AL_SEC_LETTURA
+        + token_totali * FATTORE_ESPANSIONE / TOKEN_AL_SEC_SCRITTURA
+        + len(blocchi) * token_istruzione / TOKEN_AL_SEC_LETTURA
+    )
+
+    destinazione = opzioni.output or opzioni.pdf.with_suffix(".bilingue.html")
+    cartella_cache = destinazione.with_suffix(".parti")
+    titolo = opzioni.titolo or opzioni.pdf.stem.replace("-", " ").replace("_", " ")
+
+    print(f"pagine estratte:  {len(pagine)}", file=sys.stderr)
+    print(f"paragrafi:        {len(paragrafi)}", file=sys.stderr)
+    print(f"blocchi:          {len(blocchi)} da max {token_blocco} token", file=sys.stderr)
+    print(f"token da leggere: ~{token_totali}", file=sys.stderr)
+    print(f"stima:            {formatta_durata(secondi_stimati)}", file=sys.stderr)
+    print(f"output:           {destinazione}", file=sys.stderr)
+
+    if opzioni.prova:
+        if blocchi:
+            anteprima = blocchi[0][:200].replace("\n", " ")
+            print(f"primo blocco:     {anteprima}...", file=sys.stderr)
+        return
+
+    if opzioni.riparti_da_zero and cartella_cache.is_dir():
+        for vecchio in cartella_cache.glob("*.json"):
+            vecchio.unlink()
+    cartella_cache.mkdir(parents=True, exist_ok=True)
+
+    coppie: list[dict] = []
+    tempi: list[float] = []
+    riusati = 0
+
+    for indice, blocco in enumerate(blocchi, start=1):
+        impronta = hashlib.sha256(blocco.encode()).hexdigest()[:16]
+        parte = cartella_cache / f"{indice:04d}.json"
+
+        if parte.is_file():
+            salvato = json.loads(parte.read_text(encoding="utf-8"))
+            # L'impronta protegge dal riuso di una parte appartenente a un
+            # testo diverso, se il PDF o i parametri sono cambiati.
+            if salvato.get("impronta") == impronta:
+                coppie.append(salvato)
+                riusati += 1
+                continue
+
+        inizio = time.monotonic()
+        try:
+            traduzione = traduci(blocco, conf)
+        except RuntimeError as eccezione:
+            avviso(f"blocco {indice} non tradotto: {eccezione}")
+            avviso(f"i {len(coppie)} blocchi completati sono in {cartella_cache}: rilancia per riprendere.")
+            raise SystemExit(1) from None
+        except KeyboardInterrupt:
+            avviso(f"interrotto. {len(coppie)} blocchi salvati: rilancia per riprendere.")
+            raise SystemExit(130) from None
+        durata = time.monotonic() - inizio
+        tempi.append(durata)
+
+        if not traduzione:
+            avviso(f"blocco {indice}: il modello ha restituito una risposta vuota.")
+
+        coppia = {
+            "indice": indice,
+            "impronta": impronta,
+            "originale": blocco,
+            "traduzione": traduzione,
+            "secondi": round(durata, 1),
+        }
+        parte.write_text(json.dumps(coppia, ensure_ascii=False, indent=1), encoding="utf-8")
+        coppie.append(coppia)
+
+        media = sum(tempi) / len(tempi)
+        rimanenti = len(blocchi) - indice
+        print(
+            f"  blocco {indice}/{len(blocchi)} in {formatta_durata(durata)}"
+            f" — restano ~{formatta_durata(media * rimanenti)}",
+            file=sys.stderr,
+        )
+
+    if riusati:
+        print(f"blocchi riusati dalla cache: {riusati}", file=sys.stderr)
+
+    scrivi_html(coppie, destinazione, titolo, conf)
+
+    righe_jsonl = destinazione.with_suffix(".jsonl")
+    with righe_jsonl.open("w", encoding="utf-8") as flusso:
+        for coppia in coppie:
+            dati = {k: v for k, v in coppia.items() if k != "impronta"}
+            flusso.write(json.dumps(dati, ensure_ascii=False) + "\n")
+
+    print(f"fatto: {destinazione}", file=sys.stderr)
+    print(f"coppie anche in: {righe_jsonl}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

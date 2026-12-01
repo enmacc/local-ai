@@ -1,7 +1,9 @@
 # local-ai
 
-Assistente AI personale su testi e documenti, interamente locale. Un comando
-da terminale, `ai`, che prende un'istruzione e un file e stampa la risposta.
+Assistente AI personale su testi e documenti, interamente locale. Due comandi
+da terminale: `ai`, che prende un'istruzione e un file e stampa la risposta, e
+`ai-translate`, che traduce un PDF producendo originale e traduzione
+affiancati.
 
 Nessun account, nessuna chiave API, nessun costo, nessun dato che esce dalla
 macchina. Il modello gira in Ollama, che ascolta solo su `127.0.0.1:11434`:
@@ -30,6 +32,7 @@ Tutto già presente su questa macchina.
 | `pdftotext`, `pdfinfo` | PDF con testo (`poppler-utils`) | per i PDF |
 | `pdftoppm` + `tesseract` | OCR dei PDF scansionati (`ita`, `eng`) | per le scansioni |
 | `pandoc` | `.odt`, `.docx`, `.rtf`, `.html`, `.epub` | per i documenti |
+| `python3` | `ai-translate` | per tradurre |
 
 Modello in uso: `qwen3.5:4b` (3.3 GB). Scelto perché è il più grande che
 resta reattivo su questa CPU — vedi [Prestazioni](#prestazioni).
@@ -208,6 +211,93 @@ altro comando, dove una struttura che cambia a ogni giro è inutilizzabile.
 
 La regola che si ricava dagli esempi: bassa per estrarre e correggere, lasciata
 al modello per riassumere e riformulare. Si sovrascrive al volo con `-T`.
+
+## Tradurre un PDF affiancato
+
+`bin/ai-translate` è il secondo strumento del progetto: prende un PDF in una
+lingua e produce una pagina HTML con l'originale e la traduzione in due
+colonne, tradotta a blocchi dal modello locale.
+
+```bash
+ai-translate racconto.pdf                      # tutto, in italiano
+ai-translate racconto.pdf -f 1 -l 12           # solo le pagine 1-12
+ai-translate racconto.pdf --glossario nomi.txt # nomi e termini fissi
+ai-translate racconto.pdf -n                   # piano e stima, senza tradurre
+```
+
+È in Python e non in bash come `ai` perché il lavoro qui è ricostruire i
+paragrafi, riunire le parole spezzate a fine riga e contare i token per
+riempire i blocchi: manipolazione di testo, dove bash diventa illeggibile.
+
+### Perché i blocchi sono più piccoli di quanto sembri
+
+Nella traduzione l'output è lungo quanto l'input, e in italiano di più: il
+tokenizzatore è tarato sull'inglese. Nei 4096 token del contesto devono stare
+*insieme* il testo di partenza, l'istruzione e la traduzione. Il blocco utile
+risulta quindi circa un terzo della finestra — intorno ai 1600 token, contro
+i 3500 che userebbe un riassunto.
+
+È il calcolo che lo strumento fa da sé; `--blocco` lo forza a mano.
+
+### Come si tiene l'allineamento
+
+Un blocco corrisponde a una riga della tabella. Non si chiede al modello di
+restituire lo stesso numero di paragrafi che gli è stato dato: a volte ne
+restituirebbe uno in più o in meno, e da quel punto le due colonne
+slitterebbero per tutto il resto del documento. L'accoppiamento è vero per
+costruzione, non per fiducia.
+
+### Pulizia del PDF
+
+È la parte che decide la qualità del risultato. `pdftotext` di un libro
+restituisce numeri di pagina, intestazioni ripetute su ogni pagina e parole
+spezzate dal trattino di fine riga. Lo strumento scarta le righe che tornano
+su più della metà delle pagine, elimina i numeri di pagina isolati, riunisce
+le parole spezzate e ricompone i paragrafi frantumati in righe.
+
+Quando un PDF non separa i paragrafi con righe vuote — succede spesso — la
+struttura viene ricavata dalla lunghezza delle righe: in un testo impaginato
+tutte le righe arrivano al margine destro tranne l'ultima di ogni paragrafo,
+quindi una riga corta che termina con un punto segnala una fine di paragrafo.
+
+### Lavoro ripartibile
+
+Ogni blocco tradotto viene scritto subito in una cartella `.parti` accanto
+all'output, con l'impronta del testo di partenza. Rilanciando il comando i
+blocchi già fatti vengono riusati e il lavoro riprende da dove si era
+interrotto; se il PDF o i parametri cambiano, l'impronta non corrisponde più
+e quei blocchi vengono ritradotti. Serve perché un racconto sono decine di
+minuti e un romanzo sono ore.
+
+Oltre all'HTML viene prodotto un `.jsonl` con una coppia originale/traduzione
+per riga, per ricavarne altri formati.
+
+### Quanto ci vuole, davvero
+
+A 33 token/s in lettura e 10 in scrittura, con la traduzione più lunga
+dell'originale:
+
+| Testo | Tempo |
+| --- | --- |
+| 3 blocchi da 150 token (misura reale) | 57 s |
+| un racconto da 10.000 parole | ~40 min |
+| un romanzo | diverse ore, da fare a riprese |
+
+### La qualità: leggibile, non pubblicabile
+
+La traduzione è comprensibile e scorre, ma la produce un modello da 4
+miliardi di parametri. Nella prova su un testo narrativo inglese ha tradotto
+«gardener» con «ortolettico», parola che non esiste, e ha prodotto
+costruzioni legnose come «essa non se ne è mai andata». Va benissimo come
+supporto alla lettura di un testo in lingua originale, o come prima stesura
+da rivedere. Non come traduzione finita.
+
+Due limiti strutturali da conoscere:
+
+- **Ogni blocco è tradotto per conto suo**, senza memoria dei precedenti.
+  Nomi e termini possono variare da un blocco all'altro: per questo esiste
+  `--glossario`, un file con le corrispondenze da tenere fisse.
+- **Lo stile può cambiare** tra blocchi distanti, per lo stesso motivo.
 
 ## Prestazioni
 
