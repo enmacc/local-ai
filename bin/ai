@@ -10,7 +10,7 @@
 #
 set -euo pipefail
 
-readonly VERSION="1.1"
+readonly VERSION="1.2"
 
 # Radice del progetto, risolta anche se lo script è raggiunto via symlink.
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
@@ -18,13 +18,22 @@ readonly PROJECT_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 readonly PROMPTS_DIR="$PROJECT_DIR/prompts"
 
 # Velocità misurate su questo portatile (Ryzen 5 7530U, CPU-only, qwen3.5:4b).
-# Servono solo a stimare l'attesa prima di partire. Vedi README, "Prestazioni".
+# Servono a stimare l'attesa prima di partire. Vedi README, "Prestazioni".
 readonly TOKEN_AL_SEC=33
 readonly CARATTERI_PER_TOKEN=4
 readonly SOGLIA_AVVISO_SEC=90
 
+# Finestra di contesto richiesta a Ollama. Il modello ne dichiara molta di
+# più, ma ogni token costa RAM e tempo: 4096 è il default di Ollama e il
+# valore con cui sono state misurate le prestazioni. Passandolo in modo
+# esplicito, il limite è noto e il controllo sotto può essere affidabile.
+CONTESTO="${AI_CTX:-4096}"
+# Token tenuti da parte per la risposta: l'input non può occupare tutto.
+readonly RISERVA_RISPOSTA=600
+
 MODELLO="${AI_MODEL:-qwen3.5:4b}"
 OLLAMA_HOST_URL="${OLLAMA_HOST:-http://127.0.0.1:11434}"
+TIMEOUT_RISPOSTA="${AI_TIMEOUT:-900}"
 
 istruzione=""
 file_input=""
@@ -34,7 +43,10 @@ limite_caratteri="${AI_MAX_CHARS:-0}"
 solo_stima=0
 conferma_automatica=0
 pensiero=0
+temperatura=""          # effettiva: da riga di comando o dal prompt
+temperatura_cli=""      # da -T, ha la precedenza
 lingue_ocr="${AI_OCR_LANGS:-ita+eng}"
+CAPACITA_MODELLO="[]"
 RESTANTI=()
 
 TMPDIR_LAVORO=""
@@ -63,17 +75,25 @@ USO
 OPZIONI
   -p NOME     usa l'istruzione salvata in prompts/NOME.md
   -m MODELLO  modello Ollama da usare (default: $MODELLO, o \$AI_MODEL)
+  -T N        temperatura da 0 a 2: bassa = ripetibile, alta = creativa.
+              Sovrascrive quella dichiarata nel prompt.
   -r DA-A     solo queste pagine del PDF (es. -r 3-7, -r 5-5)
   -c N        taglia l'input a N caratteri (0 = nessun limite)
   -o FILE     salva la risposta su FILE, oltre a mostrarla
   -t          attiva il ragionamento del modello: risposte migliori, molto
               più lente. Per default è disattivato.
-  -n          non chiamare il modello: mostra solo dimensioni e stima tempi
-  -y          non chiedere conferma sugli input lunghi
+  -n          non chiamare il modello: mostra dimensioni, tempi e contesto
+  -y          procedi senza chiedere conferma
   -l          elenca le istruzioni salvate e i modelli disponibili
   -h          questo aiuto
 
-Le opzioni possono stare prima o dopo il nome del file.
+Le opzioni funzionano sia prima sia dopo il nome del file.
+
+CONTESTO
+  Il modello legge al massimo $CONTESTO token per volta, domanda e risposta
+  comprese: circa $(( (CONTESTO - RISERVA_RISPOSTA) * CARATTERI_PER_TOKEN / 1000 ))0 caratteri di input. Oltre quel limite il testo
+  verrebbe troncato in silenzio, quindi lo script si ferma e avvisa.
+  Si allarga con \$AI_CTX, al prezzo di RAM e tempo.
 
 FORMATI
   testo semplice  .txt .md e qualsiasi file di testo
@@ -85,7 +105,7 @@ ESEMPI
   ai -p summary -r 1-4 contratto.pdf
   ai -p proofread lettera.md -o lettera-corretta.md
   pdftotext -layout bolletta.pdf - | ai "estrai importo e scadenza"
-  ai -n relazione.odt          # quanto ci metterebbe?
+  ai -n relazione.odt          # ci entra? quanto ci metterebbe?
 FINE
 }
 
@@ -94,8 +114,9 @@ elenca() {
     if compgen -G "$PROMPTS_DIR/*.md" > /dev/null; then
         for p in "$PROMPTS_DIR"/*.md; do
             nome="$(basename "$p" .md)"
-            prima_riga="$(grep -m1 -v '^\s*$' "$p" || true)"
-            printf '  %-14s %s\n' "$nome" "${prima_riga:0:60}"
+            temp="$(sed -n '2,/^---$/s/^temperature:[[:space:]]*//p' "$p" | head -1)"
+            prima_riga="$(grep -m1 -vE '^\s*$|^---$|^[a-z_]+:' "$p" || true)"
+            printf '  %-14s %-6s %s\n' "$nome" "${temp:+T=$temp}" "${prima_riga:0:52}"
         done
     else
         printf '  (nessuna)\n'
@@ -104,18 +125,73 @@ elenca() {
     ollama list 2>/dev/null | tail -n +2 | sed 's/^/  /' || printf '  (ollama non raggiungibile)\n'
 }
 
+# Legge un'istruzione salvata, interpretando l'eventuale front matter
+# iniziale delimitato da --- e togliendolo dal testo inviato al modello.
+leggi_prompt() {
+    local file="$1" riga chiave valore numero=0 stato="corpo"
+    istruzione=""
+
+    while IFS= read -r riga || [[ -n "$riga" ]]; do
+        numero=$((numero + 1))
+
+        if [[ "$numero" -eq 1 && "$riga" == "---" ]]; then
+            stato="frontmatter"
+            continue
+        fi
+
+        if [[ "$stato" == "frontmatter" ]]; then
+            if [[ "$riga" == "---" ]]; then
+                stato="corpo"
+                continue
+            fi
+            chiave="$(printf '%s' "${riga%%:*}" | tr -d '[:space:]')"
+            valore="$(printf '%s' "${riga#*:}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            case "$chiave" in
+                temperature) temperatura="$valore" ;;
+                '') ;;
+                *) avviso "chiave ignorata nel front matter di $(basename "$file"): $chiave" ;;
+            esac
+            continue
+        fi
+
+        istruzione+="$riga"$'\n'
+    done < "$file"
+
+    [[ -n "${istruzione//[[:space:]]/}" ]] || errore "l'istruzione in $(basename "$file") è vuota."
+}
+
+valida_temperatura() {
+    local t="$1"
+    [[ "$t" =~ ^[0-9]+(\.[0-9]+)?$ ]] || errore "temperatura non valida: '$t' (atteso un numero da 0 a 2)."
+    awk -v v="$t" 'BEGIN { exit (v >= 0 && v <= 2) ? 0 : 1 }' \
+        || errore "temperatura fuori intervallo: '$t' (ammesso da 0 a 2)."
+}
+
+# Vero se c'è un terminale a cui porre domande. La redirezione su un comando
+# semplice fallisce senza terminare la shell, al contrario di `exec`.
+ha_terminale() { { true < /dev/tty; } 2>/dev/null; }
+
+# Chiede conferma. Restituisce 1 se l'utente rifiuta o se non c'è terminale.
+chiedi_conferma() {
+    local domanda="$1" risposta=""
+    ha_terminale || return 1
+    read -r -p "$domanda" risposta < /dev/tty || return 1
+    [[ "$risposta" =~ ^[sSyY]$ ]]
+}
+
 # Analizza le opzioni e lascia in RESTANTI gli argomenti non-opzione.
 # Richiamabile più volte, così le opzioni possono stare anche dopo il file.
 analizza_opzioni() {
     OPTIND=1
-    while getopts ':p:m:r:c:o:ntylh' opzione "$@"; do
+    while getopts ':p:m:T:r:c:o:ntylh' opzione "$@"; do
         case "$opzione" in
             p)
                 file_prompt="$PROMPTS_DIR/$OPTARG.md"
                 [[ -r "$file_prompt" ]] || errore "istruzione '$OPTARG' inesistente. Vedi: ai -l"
-                istruzione="$(cat "$file_prompt")"
+                leggi_prompt "$file_prompt"
                 ;;
             m) MODELLO="$OPTARG" ;;
+            T) temperatura_cli="$OPTARG" ;;
             r) intervallo_pagine="$OPTARG" ;;
             c) limite_caratteri="$OPTARG" ;;
             o) file_output="$OPTARG" ;;
@@ -133,18 +209,35 @@ analizza_opzioni() {
 
 # Verifica che il servizio locale risponda prima di fare lavoro inutile.
 controlla_ollama() {
-    command -v ollama > /dev/null || errore "ollama non è installato."
+    command -v curl > /dev/null || errore "serve curl."
+    command -v jq > /dev/null || errore "serve jq."
     curl -sf -m 5 "$OLLAMA_HOST_URL/api/version" > /dev/null \
         || errore "il servizio Ollama non risponde su $OLLAMA_HOST_URL (prova: systemctl start ollama)."
 }
 
-# Vero se il modello scelto è un "thinking model": solo a questi si può
-# passare --think, e sono quelli che senza freno generano per minuti.
+# Verifica che il modello esista e memorizza le sue capacità. Senza questo
+# controllo un nome sbagliato in -m produce un errore dentro lo stream, con
+# uscita 0: invisibile a uno script che usi `ai` in una pipe.
+controlla_modello() {
+    local risposta
+    risposta="$(curl -s -m 15 "$OLLAMA_HOST_URL/api/show" \
+        -d "$(jq -nc --arg m "$MODELLO" '{model: $m}')" 2>/dev/null)" \
+        || errore "non riesco a interrogare il modello $MODELLO."
+
+    if jq -e 'has("error")' > /dev/null 2>&1 <<< "$risposta"; then
+        avviso "modello non disponibile: $(jq -r '.error' <<< "$risposta")"
+        avviso "modelli installati:"
+        ollama list 2>/dev/null | tail -n +2 | sed 's/^/    /' >&2
+        errore "indicane uno con -m, oppure scaricalo: ollama pull $MODELLO"
+    fi
+
+    CAPACITA_MODELLO="$(jq -c '.capabilities // []' <<< "$risposta")"
+}
+
+# Vero se il modello è un "thinking model": solo a questi si può passare
+# think, e sono quelli che senza freno generano per minuti.
 modello_pensa() {
-    local corpo
-    corpo="$(jq -nc --arg m "$MODELLO" '{model: $m}')"
-    curl -sf -m 15 "$OLLAMA_HOST_URL/api/show" -d "$corpo" 2>/dev/null \
-        | jq -e '(.capabilities // []) | index("thinking")' > /dev/null 2>&1
+    jq -e 'index("thinking")' > /dev/null 2>&1 <<< "$CAPACITA_MODELLO"
 }
 
 # Estrae testo da un PDF, con OCR di riserva se il PDF è una scansione.
@@ -203,6 +296,33 @@ leggi_contenuto() {
     esac
 }
 
+# Invia il prompt all'API locale in streaming e stampa il solo testo.
+# Si usa l'API e non `ollama run` perché num_ctx e temperature non sono
+# impostabili da riga di comando.
+chiama_modello() {
+    local prompt="$1" opzioni corpo
+
+    opzioni="$(jq -nc --argjson ctx "$CONTESTO" '{num_ctx: $ctx}')"
+    if [[ -n "$temperatura" ]]; then
+        opzioni="$(jq -c --argjson t "$temperatura" '. + {temperature: $t}' <<< "$opzioni")"
+    fi
+
+    if modello_pensa; then
+        corpo="$(jq -nc --arg m "$MODELLO" --arg p "$prompt" --argjson o "$opzioni" \
+            --argjson th "$([[ "$pensiero" -eq 1 ]] && echo true || echo false)" \
+            '{model: $m, prompt: $p, stream: true, think: $th, options: $o}')"
+    else
+        [[ "$pensiero" -eq 1 ]] && avviso "il modello $MODELLO non supporta il ragionamento: -t ignorato."
+        corpo="$(jq -nc --arg m "$MODELLO" --arg p "$prompt" --argjson o "$opzioni" \
+            '{model: $m, prompt: $p, stream: true, options: $o}')"
+    fi
+
+    # jq -j --unbuffered stampa i frammenti man mano, senza righe né virgolette.
+    curl -sN -m "$TIMEOUT_RISPOSTA" "$OLLAMA_HOST_URL/api/generate" -d "$corpo" \
+        | jq -j --unbuffered 'if .error then "\n[errore dal modello: " + .error + "]\n" else (.response // "") end'
+    printf '\n'
+}
+
 # --- argomenti ---------------------------------------------------------------
 
 analizza_opzioni "$@"
@@ -227,12 +347,23 @@ if [[ $# -ge 1 ]]; then
     [[ $# -ge 1 ]] && avviso "argomenti ignorati: $*"
 fi
 
+# -T vince sul front matter del prompt.
+[[ -n "$temperatura_cli" ]] && temperatura="$temperatura_cli"
+[[ -n "$temperatura" ]] && valida_temperatura "$temperatura"
+
+[[ "$CONTESTO" =~ ^[0-9]+$ && "$CONTESTO" -ge 512 ]] \
+    || errore "AI_CTX non valido: '$CONTESTO' (atteso un intero >= 512)."
+
 # --- input -------------------------------------------------------------------
 
 contenuto=""
 if [[ -n "$file_input" ]]; then
     contenuto="$(leggi_contenuto "$file_input")"
-elif [[ ! -t 0 ]]; then
+elif [[ -p /dev/stdin || -f /dev/stdin ]]; then
+    # Si legge lo standard input solo se è davvero una pipe o un file
+    # rediretto. Il controllo `! -t 0` non basta: con lo stdin chiuso o su
+    # /dev/null — in uno script, in cron — `cat` resterebbe in attesa per
+    # sempre di un input che non arriva, e una domanda secca si pianterebbe.
     contenuto="$(cat)"
 fi
 
@@ -242,43 +373,53 @@ if [[ "$limite_caratteri" -gt 0 && "${#contenuto}" -gt "$limite_caratteri" ]]; t
 fi
 
 caratteri="${#contenuto}"
-token_stimati=$((caratteri / CARATTERI_PER_TOKEN))
-secondi_stimati=$((token_stimati / TOKEN_AL_SEC))
+token_istruzione=$(( ${#istruzione} / CARATTERI_PER_TOKEN ))
+token_stimati=$(( caratteri / CARATTERI_PER_TOKEN + token_istruzione ))
+secondi_stimati=$(( token_stimati / TOKEN_AL_SEC ))
+token_disponibili=$(( CONTESTO - RISERVA_RISPOSTA ))
+sfonda_contesto=0
+[[ "$token_stimati" -gt "$token_disponibili" ]] && sfonda_contesto=1
 
 if [[ "$solo_stima" -eq 1 ]]; then
-    printf 'modello:     %s\n' "$MODELLO"
+    printf 'modello:      %s\n' "$MODELLO"
+    printf 'temperatura:  %s\n' "${temperatura:-default del modello}"
     printf 'ragionamento: %s\n' "$([[ "$pensiero" -eq 1 ]] && echo attivo || echo disattivato)"
-    printf 'input:       %s caratteri, ~%s token\n' "$caratteri" "$token_stimati"
-    printf 'lettura:     ~%ss (stima a %s token/s)\n' "$secondi_stimati" "$TOKEN_AL_SEC"
-    printf 'istruzione:  %s\n' "${istruzione:0:70}"
+    printf 'input:        %s caratteri, ~%s token (istruzione inclusa)\n' "$caratteri" "$token_stimati"
+    printf 'contesto:     %s token, di cui %s utilizzabili per l'\''input\n' "$CONTESTO" "$token_disponibili"
+    if [[ "$sfonda_contesto" -eq 1 ]]; then
+        printf 'verdetto:     NON CI ENTRA, eccede di ~%s token\n' "$((token_stimati - token_disponibili))"
+    else
+        printf 'verdetto:     ci entra, avanzano ~%s token\n' "$((token_disponibili - token_stimati))"
+    fi
+    printf 'lettura:      ~%ss (stima a %s token/s)\n' "$secondi_stimati" "$TOKEN_AL_SEC"
+    printf 'istruzione:   %s\n' "$(printf '%s' "${istruzione:0:70}" | tr '\n' ' ')"
     exit 0
 fi
 
-if [[ "$secondi_stimati" -gt "$SOGLIA_AVVISO_SEC" && "$conferma_automatica" -eq 0 ]]; then
+# Il contesto è il vincolo vero: oltre il limite il testo in eccesso viene
+# scartato in silenzio, e la risposta sembra valida pur basandosi su una
+# parte sola del documento.
+if [[ "$sfonda_contesto" -eq 1 ]]; then
+    avviso "l'input non entra nel contesto: ~$token_stimati token contro $token_disponibili disponibili."
+    avviso "Proseguendo, le parti in eccesso vengono troncate senza preavviso."
+    avviso "Rimedi: -r per limitare le pagine, -c per i caratteri, oppure AI_CTX=$(( (token_stimati + RISERVA_RISPOSTA + 1023) / 1024 * 1024 )) per allargare il contesto (più RAM e più tempo)."
+    if [[ "$conferma_automatica" -eq 0 ]] \
+        && ! chiedi_conferma "Procedo comunque, accettando il troncamento? [s/N] "; then
+        errore "annullato. Riduci l'input, allarga AI_CTX, oppure forza con -y."
+    fi
+elif [[ "$secondi_stimati" -gt "$SOGLIA_AVVISO_SEC" ]]; then
+    # Qui è solo lento, non sbagliato: senza terminale si procede comunque.
     avviso "input grande: ~$token_stimati token, solo per leggerlo servono ~${secondi_stimati}s."
-    avviso "Riduci con -r (pagine) o -c (caratteri), oppure confermi."
-    if [[ -r /dev/tty ]]; then
-        read -r -p "Procedo? [s/N] " risposta < /dev/tty || risposta=""
-        [[ "$risposta" =~ ^[sSyY]$ ]] || { avviso "annullato."; exit 1; }
+    if [[ "$conferma_automatica" -eq 0 ]] && ha_terminale \
+        && ! chiedi_conferma "Procedo? [s/N] "; then
+        errore "annullato."
     fi
 fi
 
 # --- chiamata ----------------------------------------------------------------
 
 controlla_ollama
-
-# Senza freno un thinking model ragiona per minuti a 10 token/s: per l'uso
-# sporadico il ragionamento resta spento, e con -t si accende ma si nasconde.
-opzioni_ollama=()
-if modello_pensa; then
-    if [[ "$pensiero" -eq 1 ]]; then
-        opzioni_ollama+=(--think=true --hidethinking)
-    else
-        opzioni_ollama+=(--think=false)
-    fi
-elif [[ "$pensiero" -eq 1 ]]; then
-    avviso "il modello $MODELLO non supporta il ragionamento: -t ignorato."
-fi
+controlla_modello
 
 if [[ -n "$contenuto" ]]; then
     prompt="$(printf '%s\n\n--- TESTO ---\n%s\n' "$istruzione" "$contenuto")"
@@ -287,8 +428,8 @@ else
 fi
 
 if [[ -n "$file_output" ]]; then
-    printf '%s' "$prompt" | ollama run "${opzioni_ollama[@]}" "$MODELLO" | tee "$file_output"
+    chiama_modello "$prompt" | tee "$file_output"
     avviso "risposta salvata in $file_output"
 else
-    printf '%s' "$prompt" | ollama run "${opzioni_ollama[@]}" "$MODELLO"
+    chiama_modello "$prompt"
 fi

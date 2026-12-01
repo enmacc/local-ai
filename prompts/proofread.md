@@ -1,3 +1,6 @@
+---
+temperature: 0.2
+---
 Correggi il testo che segue: ortografia, grammatica, punteggiatura e accordi.
 
 Regole:

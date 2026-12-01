@@ -1,3 +1,6 @@
+---
+temperature: 0.1
+---
 Estrai dal testo che segue i dati strutturati e restituiscili in JSON valido.
 
 Campi da cercare, quando presenti:
