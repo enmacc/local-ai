@@ -91,6 +91,13 @@ lettura:     ~365s (stima a 33 token/s)
 
 Sei minuti solo per leggerlo: meglio `-r` su un intervallo di pagine.
 
+### Esempi eseguibili
+
+In [`examples/`](examples/) ci sono tre casi pronti all'uso — un verbale da
+riassumere, una fattura PDF da cui estrarre dati, un testo da correggere —
+con l'output realmente prodotto dal modello e i difetti che ha mostrato.
+Sono il modo più rapido per capire cosa aspettarsi.
+
 ## Istruzioni salvate
 
 Un'istruzione riutilizzabile è un semplice file Markdown in `prompts/`. Il
@@ -228,7 +235,7 @@ Contenuto riformulato per conformità alle licenze delle fonti.
 Il linter Markdown usa il `.markdownlint.json` nella root di `Private/`:
 
 ```bash
-cd ~/Private && npx markdownlint-cli@0.33.0 "projects/local-ai/*.md"
+cd ~/Private && npx markdownlint-cli@0.33.0 "projects/local-ai/*.md" "projects/local-ai/examples/*.md"
 ```
 
 I file in `prompts/` sono esclusi di proposito: non sono documenti ma testo
