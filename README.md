@@ -223,11 +223,55 @@ ai-translate racconto.pdf                      # tutto, in italiano
 ai-translate racconto.pdf -f 1 -l 12           # solo le pagine 1-12
 ai-translate racconto.pdf --glossario nomi.txt # nomi e termini fissi
 ai-translate racconto.pdf -n                   # piano e stima, senza tradurre
+ai-translate racconto.pdf --mostra-prompt      # cosa riceve il modello
 ```
 
 È in Python e non in bash come `ai` perché il lavoro qui è ricostruire i
 paragrafi, riunire le parole spezzate a fine riga e contare i token per
 riempire i blocchi: manipolazione di testo, dove bash diventa illeggibile.
+
+### Dove sta il prompt
+
+In `prompts/templates/translate.md`, un file di testo che puoi aprire e
+modificare senza toccare il codice, con lo stesso front matter dei prompt di
+`ai`:
+
+```markdown
+---
+temperature: 0.2
+---
+Traduci in {lingua_arrivo} il testo {lingua_partenza} che segue.
+
+Regole:
+
+- Traduci tutto il testo, senza riassumere, commentare o aggiungere nulla.
+...
+{glossario}
+--- TESTO ---
+{testo}
+```
+
+I quattro segnaposto vengono riempiti a ogni blocco: `{lingua_partenza}`,
+`{lingua_arrivo}`, `{glossario}` e `{testo}`. Nessuno è obbligatorio — se
+togli `{testo}`, il brano viene accodato in fondo.
+
+Sta in una sottocartella di `prompts/` perché `ai -l` elenca solo
+`prompts/*.md`: un modello pieno di segnaposto non ha senso passarlo a
+`ai -p`.
+
+Per vedere esattamente cosa riceve il modello, segnaposto risolti compresi:
+
+```bash
+ai-translate --mostra-prompt racconto.pdf
+```
+
+È il modo giusto per mettere a punto le regole: modifichi il file, guardi il
+prompt, provi su due pagine con `-f 1 -l 2`. Con `--istruzione FILE` ne usi
+uno alternativo senza toccare quello buono, utile per confrontare due
+formulazioni sullo stesso brano.
+
+La temperatura dichiarata nel front matter si applica da sola, e `-T` la
+sovrascrive al volo.
 
 ### Perché i blocchi sono più piccoli di quanto sembri
 

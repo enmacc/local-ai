@@ -242,7 +242,10 @@ def componi_blocchi(paragrafi: list[str], token_massimi: int) -> list[str]:
 
 # --- traduzione --------------------------------------------------------------
 
-ISTRUZIONE = """Traduci in {lingua_arrivo} il testo {lingua_partenza} che segue.
+# Istruzione di riserva, usata se il file del prompt non si trova. Il testo
+# vero sta in prompts/templates/translate.md, che è modificabile senza
+# toccare il codice: vedi README, "Dove sta il prompt".
+ISTRUZIONE_DI_RISERVA = """Traduci in {lingua_arrivo} il testo {lingua_partenza} che segue.
 
 Regole:
 
@@ -256,6 +259,48 @@ Regole:
 {testo}
 """
 
+# Il prompt sta in una sottocartella di prompts/ perché `ai -l` elenca solo
+# prompts/*.md: qui c'è un modello con segnaposto, che non ha senso passare
+# a `ai -p`.
+PERCORSO_PROMPT = Path(__file__).resolve().parent.parent / "prompts" / "templates" / "translate.md"
+
+
+def separa_frontmatter(testo: str) -> tuple[dict[str, str], str]:
+    """Estrae l'eventuale front matter iniziale delimitato da ---.
+
+    Stesso formato usato dai prompt di `ai`, così le due parti del progetto
+    si comportano allo stesso modo.
+    """
+    righe = testo.splitlines()
+    if not righe or righe[0].strip() != "---":
+        return {}, testo
+
+    intestazione: dict[str, str] = {}
+    for indice, riga in enumerate(righe[1:], start=1):
+        if riga.strip() == "---":
+            return intestazione, "\n".join(righe[indice + 1 :])
+        if ":" in riga:
+            chiave, valore = riga.split(":", 1)
+            intestazione[chiave.strip()] = valore.strip()
+
+    # Delimitatore di chiusura mancante: si considera tutto corpo.
+    return {}, testo
+
+
+def carica_istruzione(percorso: Path | None) -> tuple[str, dict[str, str]]:
+    """Legge il modello di prompt dal file, con riserva interna."""
+    scelto = percorso or PERCORSO_PROMPT
+    if not scelto.is_file():
+        if percorso is not None:
+            errore(f"file dell'istruzione non trovato: {percorso}")
+        avviso(f"prompt non trovato in {scelto}: uso l'istruzione interna di riserva.")
+        return ISTRUZIONE_DI_RISERVA, {}
+
+    intestazione, corpo = separa_frontmatter(scelto.read_text(encoding="utf-8"))
+    if not corpo.strip():
+        errore(f"l'istruzione in {scelto} è vuota.")
+    return corpo, intestazione
+
 
 @dataclass
 class Configurazione:
@@ -267,21 +312,39 @@ class Configurazione:
     lingua_partenza: str
     lingua_arrivo: str
     glossario: str
+    istruzione: str
 
 
 def costruisci_prompt(blocco: str, conf: Configurazione) -> str:
+    """Riempie i segnaposto del modello di prompt.
+
+    Si usa replace e non str.format perché il prompt è un file modificabile:
+    una parentesi graffa di troppo, o un segnaposto rimosso, farebbero
+    fallire format con un errore incomprensibile.
+    """
     sezione_glossario = ""
     if conf.glossario:
         sezione_glossario = (
             "\nUsa queste corrispondenze fisse, sempre uguali:\n\n"
             f"{conf.glossario}\n"
         )
-    return ISTRUZIONE.format(
-        lingua_partenza=conf.lingua_partenza,
-        lingua_arrivo=conf.lingua_arrivo,
-        glossario=sezione_glossario,
-        testo=blocco,
-    )
+
+    sostituzioni = {
+        "{lingua_partenza}": conf.lingua_partenza,
+        "{lingua_arrivo}": conf.lingua_arrivo,
+        "{glossario}": sezione_glossario,
+        "{testo}": blocco,
+    }
+
+    prompt = conf.istruzione
+    for segnaposto, valore in sostituzioni.items():
+        prompt = prompt.replace(segnaposto, valore)
+
+    # Se il modello di prompt non prevede dove va il testo, lo si accoda.
+    if "{testo}" not in conf.istruzione:
+        prompt = f"{prompt.rstrip()}\n\n--- TESTO ---\n{blocco}\n"
+
+    return prompt
 
 
 def traduci(blocco: str, conf: Configurazione) -> str:
@@ -458,10 +521,15 @@ def argomenti() -> argparse.Namespace:
     analizzatore.add_argument("-m", "--modello", default="qwen3.5:4b")
     analizzatore.add_argument("--contesto", type=int, default=4096, help="finestra di contesto (default: 4096)")
     analizzatore.add_argument("--blocco", type=int, metavar="TOKEN", help="dimensione dei blocchi; default calcolato dal contesto")
-    analizzatore.add_argument("-T", "--temperatura", type=float, default=0.2)
+    analizzatore.add_argument("-T", "--temperatura", type=float,
+                              help="temperatura 0-2; default: quella dichiarata nel prompt")
     analizzatore.add_argument("--da", default="inglese", help="lingua di partenza (default: inglese)")
     analizzatore.add_argument("--a", default="italiano", help="lingua di arrivo (default: italiano)")
     analizzatore.add_argument("--glossario", type=Path, help="file con corrispondenze fisse, una per riga")
+    analizzatore.add_argument("--istruzione", type=Path, metavar="FILE",
+                              help=f"modello di prompt da usare (default: {PERCORSO_PROMPT})")
+    analizzatore.add_argument("--mostra-prompt", action="store_true",
+                              help="stampa il prompt esatto del primo blocco ed esce")
     analizzatore.add_argument("--titolo", help="titolo del documento prodotto")
     analizzatore.add_argument("--timeout", type=int, default=900)
     analizzatore.add_argument("--host", default="http://127.0.0.1:11434")
@@ -482,15 +550,29 @@ def main() -> None:
             errore(f"glossario non trovato: {opzioni.glossario}")
         glossario = opzioni.glossario.read_text(encoding="utf-8").strip()
 
+    istruzione, intestazione = carica_istruzione(opzioni.istruzione)
+
+    # La temperatura dichiarata nel prompt vale solo se non è stata data
+    # esplicitamente sulla riga di comando.
+    temperatura = opzioni.temperatura
+    if temperatura is None:
+        try:
+            temperatura = float(intestazione.get("temperature", 0.2))
+        except ValueError:
+            errore(f"temperatura non valida nel prompt: {intestazione.get('temperature')!r}")
+    if not 0 <= temperatura <= 2:
+        errore(f"temperatura fuori intervallo: {temperatura} (ammesso da 0 a 2).")
+
     conf = Configurazione(
         modello=opzioni.modello,
         host=opzioni.host.rstrip("/"),
         contesto=opzioni.contesto,
-        temperatura=opzioni.temperatura,
+        temperatura=temperatura,
         timeout=opzioni.timeout,
         lingua_partenza=opzioni.da,
         lingua_arrivo=opzioni.a,
         glossario=glossario,
+        istruzione=istruzione,
     )
 
     # Budget: nel contesto devono stare l'istruzione, il blocco e la sua
@@ -523,7 +605,14 @@ def main() -> None:
     print(f"blocchi:          {len(blocchi)} da max {token_blocco} token", file=sys.stderr)
     print(f"token da leggere: ~{token_totali}", file=sys.stderr)
     print(f"stima:            {formatta_durata(secondi_stimati)}", file=sys.stderr)
+    print(f"temperatura:      {conf.temperatura}", file=sys.stderr)
+    print(f"istruzione:       {opzioni.istruzione or PERCORSO_PROMPT}", file=sys.stderr)
     print(f"output:           {destinazione}", file=sys.stderr)
+
+    if opzioni.mostra_prompt:
+        print("--- prompt inviato per il primo blocco ---", file=sys.stderr)
+        print(costruisci_prompt(blocchi[0] if blocchi else "", conf))
+        return
 
     if opzioni.prova:
         if blocchi:
